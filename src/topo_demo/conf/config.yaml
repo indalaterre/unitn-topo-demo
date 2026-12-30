@@ -1,0 +1,49 @@
+
+seed: 42
+lr: 2e-5
+
+device:
+  type: cpu
+
+stage1:
+  checkpoint: ${hydra:runtime.cwd}/assets/checkpoints/demo/stage1
+  motion_weights: ${stage1.checkpoint}/mm_projector.bin
+
+llm:
+  model:
+    base: meta-llama/Llama-3.1-8B-Instruct
+
+topography:
+  rho: 0.04
+  rho_max: 0.04
+
+  sigma: 1.5
+
+  epsilon: 1e-8
+  warmup_steps: 30
+
+  distances:
+    chunk_size: 2048
+
+training:
+  batch: 1
+  workers: 0
+
+motion:
+  dim: 1056
+  stride: 8
+  window_size: 16
+
+  projector_dim: 1024
+
+  tower:
+    type: mlp
+    hidden_size: 1024
+
+lora:
+  rank: 128
+  alpha: 256
+
+  loss:
+    coefficient:
+      lr: 0.1

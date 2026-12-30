@@ -1,0 +1,25 @@
+[project]
+name = "topo-demo"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Mauro de Palma", email = "maurodep1645@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "huggingface-hub>=2.8.0",
+    "hydra-core>=1.3.8",
+    "numpy>=2.5.5",
+    "peft>=0.22.0",
+    "torch>=2.16.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.27.1",
+]
+
+[project.scripts]
+topo-demo = "topo_demo:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"

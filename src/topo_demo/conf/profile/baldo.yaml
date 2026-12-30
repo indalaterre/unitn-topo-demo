@@ -1,0 +1,15 @@
+# @package _global_
+
+device:
+  type: cuda
+  distributed: true
+
+training:
+  batch_size: 32
+
+topography:
+  distances:
+    chunk_size: 2048
+
+test:
+  batch_size: 64

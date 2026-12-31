@@ -1,10 +1,12 @@
 import math
 
-from typing import Any
+from functools import lru_cache
+from typing import Any, Tuple
 from time import perf_counter
 
 import torch
 import torch.nn as nn
+from networkx.algorithms import similarity
 
 
 def build_gaussian_neighborhood(
@@ -129,7 +131,6 @@ def block_norm(gradients, reference):
 
     return reference.new_zeros((), dtype=torch.float32)
 
-
 def joint_backward(
     task_loss,
     topo_losses_fn,
@@ -153,7 +154,7 @@ def joint_backward(
     # No topography is applied. We only keep the LLama loss
     if weights.rho == 0:
         weights.steps.add_(1)
-        zero = task_norms.new_zeros(task_norms)
+        zero = torch.zeros_like(task_norms)
 
         return {
             "names": names,
@@ -256,6 +257,7 @@ def prepare_topography(
     seed,
     adapter='default',
     sigma=1.5,
+    input_channels=False
 ):
 
     if not math.isfinite(sigma) or sigma <= 0:
@@ -267,9 +269,14 @@ def prepare_topography(
     assignments = {}
 
     for name, module in modules.items():
-        B = module.lora_B[adapter].weight
+        if input_channels:
+            matrix = module.lora_A[adapter].weight
+            count = matrix.shape[1]
+        else:
+            matrix = module.lora_B[adapter].weight
+            count = matrix.shape[0]
 
-        count, device = B.shape[0], B.device
+        device = matrix.device
 
         if count < 2:
             raise ValueError(
@@ -305,6 +312,7 @@ def prepare_topography(
         topology[name] = {
             'permutation': permutation,
             'coords': coords,
+            'shape': (height, width),
             'sigma': float(sigma),
         }
 
@@ -347,12 +355,12 @@ def projection_topographic_loss(
         )
 
         count = rows.shape[0]
-        coords = state['coords'].to(device=lora_a.device, dtype=dtype)
+        coords = state['coords'].to(device=rows.device)
 
         if coords.shape != (count, 2) or base.shape != delta_w.shape:
             raise ValueError("Projection and sheet dimensions differ")
 
-        loss = GaussianCosineLoss.apply(rows, coords, state['sigma'], chunk_size)
+        loss = GaussianCosineLoss.apply(rows, coords, state['sigma'], chunk_size, state.get('shape'))
         return loss, row_norm
 
 
@@ -415,46 +423,202 @@ class LearnedTopoWeights(nn.Module):
 
 class GaussianCosineLoss(torch.autograd.Function):
 
+    """
+    This class is computing the topographic loss using the following formula:
+        L = 1/P * sum[([(z_i).T @ z_j] - G_ij)^2] where i < j and P = N(N-1)/2
+    Where:
+        - z_i is the i-th neuron normalized activation across motion windows. It's
+          one row of Z
+        - (z_i).T @ z_j is similarity of activations between two neurons
+        - G_ij is the expected similarity between i-th and j-th neurons calculated
+          using a Gaussian kernel [μ=0, σ=provided] and max value 1.
+
+    If we expand ([(z_i).T @ z_j] - G_ij)^2 we get three components:
+        - The similarity energy:
+            sum([(z_i).T @ z_j]^2) influenced by the activation given by
+            samples
+        - Cross:
+            -2 * sum([(z_i).T @ z_j] @ G_ij) how strongly the activations are aligned
+            with the expected similarities
+        - Gaussian sum:
+            sum(G_ij^2) the squared sum of all the gaussian components (this is a
+            constant and can be precomputed).
+
+    This kind of calculus can be very expensive. Taking as example the "down_proj" layer
+    of LLama we have 14.336 neurons organized in a 112x128 topographic 2D sheet.
+    This creates 102.753.280 unique pairs that the loss needs to calculate for every
+    element forward pass making the time complexity O(N^2 T) (with T #examples)
+
+    The optimization can be split in several components:
+        - Similarity energy optimization:
+            Given z the subject matrix the cosine product can be achieved calculating
+            the dot product between the matrix and its transposed: z @ z.T
+            Speaking about shapes this would be a 14.336xN @ Nx14.336 product.
+            Since we're interested to the sum of the squared entries we can use
+            a linear algebra identity:
+                            ||z @ z.T||^2 = ||z.T @ z||^2
+            This will let us use the second term of the equation calculating a
+            Nx14.336 @ 14.336xN = NxN product instead of a 14.336x14.336
+    """
+
     @staticmethod
-    def forward(ctx, rows, coors, sigma, chunk_size):
+    def forward(
+        ctx,
+        rows,
+        coors,
+        sigma,
+        chunk_size,
+        sheet_shape):
 
-        count = rows.shape[0]
-        pair_count = count * (count - 1) // 2
+        n = rows.shape[0]
+        pair_count = n * (n - 1) // 2
 
-        total = rows.new_zeros(())
-        row_grad = torch.zeros_like(rows)
+        height, width = sheet_shape
 
-        x, y = coors.unbind(dim=1)
+        # 3. gaussian_sum is the squared sum of the expected similarities over unique
+        #    neuron pairs
+        kh, kw, gaussian_sum = GaussianCosineLoss.calculate_sheet_kernels(
+            height, width,
+            sigma,
+            rows.device,
+            rows.dtype
+        )
 
-        for start in range(0, count, chunk_size):
-            stop = min(start + chunk_size, count)
+        cell = (coors[:, 0] * width + coors[:, 1]).to(rows.device)
+        z = rows.index_select(0, cell.argsort())
 
-            current = rows[start:stop]
-            remaining = rows[start:]
+        # 1. Sum squared similarities over unique neuron pairs
+        # This is the (z_ij).T @ z_ij result
+        gram = z.T @ z
+        # This gives the diagonal component of the z matrix
+        row_norm_square = z.square().sum(dim=1, keepdim=True)
+        similarity_sum = gram.square().sum() - row_norm_square.square().sum()
 
-            squared_distance = (x[start:stop, None] - x[start:]).square()
-            squared_distance += (y[start:stop, None] - y[start:]).square()
+        # 2. Compare each neuron with the Gaussian-weighted responses of all the others
+        neighbors = GaussianCosineLoss.gaussian_neighbors(z, kh, kw)
+        cross = (z * neighbors).sum()
 
-            target = torch.exp(-squared_distance / (2 * sigma ** 2))
+        # Normally it should be similarity_sum - 2*cross + gaussian_sum
+        # However we want unique pairs. To achieve it we halve the result to remove
+        # the duplicates contribution to the sums
+        # Gaussian sum is already halved
+        similarity_sum /= 2
 
-            error = current @ remaining.T
+        loss = (similarity_sum - cross + gaussian_sum) / pair_count
 
-            error.sub_(target)
-            error.triu_(diagonal=1)
+        # This is calculating the derivative of the loss function wrt z_i (the current
+        # neuron)
+        gradient = z @ gram - row_norm_square * z - neighbors
+        gradient.mul_(4 / (n * (n - 1)))
+        ctx.save_for_backward(gradient.index_select(0, cell))
 
-            total.add_(error.square().sum())
-
-            # Each pair contributes to both endpoints
-            row_grad[start:stop].addmm_(error, remaining)
-            row_grad[start:].addmm_(error.T, current)
-
-        row_grad.mul_(2.0 / pair_count)
-        ctx.save_for_backward(row_grad)
-
-        return total / pair_count
+        return loss
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any):
         (grad_output, ) = grad_outputs
         (row_grad, ) = ctx.saved_tensors
-        return grad_output * row_grad, None, None, None
+        return grad_output * row_grad, None, None, None, None
+
+    @staticmethod
+    def similarity_energy(rows: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # This is the (z_ij).T @ z_ij result
+        gram = rows.T @ rows
+        # This gives the diagonal component of the z matrix
+        row_norm_square = rows.square().sum(dim=1)
+
+        return gram.square().sum() - row_norm_square.square().sum(), gram
+
+    @staticmethod
+    def gaussian_neighbors(rows, kh, kw):
+        height = kh.shape[0]
+        width = kw.shape[0]
+
+        # Shape of rows [neurons, motion_windows]
+        activations = rows.shape[1]
+
+        # KH contains the vertical kernel with all the possible similarity expectations
+        # We need reshape to have only the columns available
+        vertical_sum = kh @ rows.reshape(height, width * activations)
+        vertical_sum = vertical_sum.reshape(height, width, activations)
+
+        mixed_sum = kw @ vertical_sum
+
+        # We need to remove similarities with same neurons
+        return mixed_sum.reshape_as(rows) - rows
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def calculate_sheet_kernels(
+        height: int,
+        width: int,
+        sigma: float,
+        device: torch.device,
+        dtype: torch.dtype):
+
+        """
+        This method is responsible for calculating all the possible values that
+        the similarity could assume in the 2D topographic sheet.
+        This will then be used as ground-truth to calculate the error of the neurons
+        activations.
+        To avoid quadratic complexity it doesn't calculate the gaussian function for every
+        position in the sheet, instead it rely on its separability property.
+
+        Given Δx and Δy the distances between 2 neurons on the grid, the expected
+        similarity would be calculated as follows:
+                    similarity = exp(-[(Δx² + Δy²) / 2σ²])
+        This formula can be split in two components
+                    similarity = exp(-(Δx² / 2σ²)) * exp(-(Δy² / 2σ²))
+        Therefore since we rely on matrices calculus we can introduce the Kronecker
+        product:
+                    similarity = Kh kron_prod Kw
+        where Kh (and Kw) are exp(-(Δ² / 2σ²))
+
+        We can precompute these matrices just ones and share them with the same grid and
+        σ values.
+
+        The gaussian_sum is returned halved to remove the duplicates contribution
+        """
+        kh = GaussianCosineLoss._generate_gaussian_axis(height, sigma, device, dtype)
+        kw = GaussianCosineLoss._generate_gaussian_axis(width, sigma, device, dtype)
+
+        h_off = kh.square().fill_diagonal_(0).sum()
+        w_off = kw.square().fill_diagonal_(0).sum()
+
+        gaussian_sum = width * h_off + height * w_off + h_off * w_off
+        return kh, kw, gaussian_sum / 2
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _generate_gaussian_axis(
+        size: int,
+        sigma: float,
+        device: torch.device,
+        dtype: torch.dtype
+    ):
+        """
+        Builds a lookup row for every possible distance between two neurons.
+        Supposing that the loss needs the expected similarity for distance 3,
+        it needs to look and the 3-th element (index = 2) of the array
+        """
+        positions = torch.arange(size, device=device, dtype=dtype)
+
+        # This line creates a matrices of all the possible distances
+        # None introduces a new dimension of size 1 so the substraction would be
+        # between a [size, 1] and a [1, size] tensor.
+        # The result is a [size, size] matrix. The abs will make each difference
+        # a relative distance
+        offsets = (positions[:, None] - positions[None, :]).abs()
+
+        weights = torch.exp(
+            -offsets.square() /
+            GaussianCosineLoss.calculate_gaussian_denominator(sigma)
+        )
+
+        return weights
+
+    @staticmethod
+    @lru_cache(maxsize=3)
+    def calculate_gaussian_denominator(sigma: float):
+        return 2 * sigma ** 2
+

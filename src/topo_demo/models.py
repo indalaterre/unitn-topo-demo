@@ -46,9 +46,11 @@ def apply_lora_to_llama(llama_model, config):
         'gate_proj', 'up_proj', 'down_proj'
     ]
 
+    target_modules = ['down_proj']
+
     lora_config = LoraConfig(r=config.lora.rank,
                              bias='none',
-                             lora_dropout=.05,
+                             lora_dropout=config.lora.dropout,
                              task_type='CAUSAL_LM',
                              lora_alpha=config.lora.alpha,
                              target_modules=target_modules)

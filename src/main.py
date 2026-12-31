@@ -6,9 +6,9 @@ import torch.distributed as dist
 from omegaconf import DictConfig
 
 from topo_demo.dataset import build_compmo_dataloader
+from topo_demo.loss import build_activation_losses, activation_joint_backward
 from topo_demo.models import load_tokenizer, load_llama, load_tower_and_projector, iter_lora_projection
-from topo_demo.topography import LearnedTopoWeights, prepare_topography, joint_backward, \
-    build_topographic_losses
+from topo_demo.topography import LearnedTopoWeights, prepare_topography
 from topo_demo.train import build_batch, build_prompts
 
 
@@ -20,10 +20,15 @@ def main(cfg: DictConfig):
 
     tokenizer = load_tokenizer(cfg.stage1.checkpoint)
 
+    activation_cache = {}
     llama_model = load_llama(cfg)
     llama_model.resize_token_embeddings(len(tokenizer))
 
-    llama_embeddings = llama_model.get_input_embeddings()
+    def capture_module_output(n):
+        def hook(_, __, output):
+            activation_cache[n] = output
+        return hook
+
 
     for name, parameter in llama_model.named_parameters():
         parameter.requires_grad_('lora_' in name)
@@ -71,6 +76,12 @@ def main(cfg: DictConfig):
         for name, module in lora_modules.items()
     }
 
+    activation_handles = [
+        module.register_forward_hook(capture_module_output(name))
+        for name, module in lora_modules.items()
+        if cfg.topography.rho != 0
+    ]
+
     parameters = [
         parameter
         for group in groups.values()
@@ -103,44 +114,57 @@ def main(cfg: DictConfig):
     topo_weights = LearnedTopoWeights(**weight_config).to(device)
     topo_weights_opt = torch.optim.SGD(topo_weights.parameters(), lr=cfg.lora.loss.coefficient.lr)
 
-    topology = prepare_topography(lora_modules,
-                                  adapter=adapter,
-                                  seed=cfg.seed,
-                                  sigma=cfg.topography.sigma)
+    topology = prepare_topography(
+        lora_modules,
+        adapter=adapter,
+        seed=cfg.seed,
+        sigma=cfg.topography.sigma,
+        input_channels=False
+    )
 
     start_epoch, global_step = 0, 0
     for step, (motions, labels) in enumerate(dataloader):
         optimizer.zero_grad(set_to_none=True)
 
         with torch.no_grad():
-            batch = build_batch(motions,
-                                labels,
-                                llama_model,
-                                tokenizer,
-                                vision_tower,
-                                llama_projector,
-                                llm_prompts,
-                                prompt_ids,
-                                motion_id,
-                                cfg,
-                                device)
+            batch, motion_mask = build_batch(
+                motions,
+                labels,
+                llama_model,
+                tokenizer,
+                vision_tower,
+                llama_projector,
+                llm_prompts,
+                prompt_ids,
+                motion_id,
+                cfg,
+                device)
 
+        activation_cache.clear()
         llm_loss = llama_model(**batch, use_cache=False).loss
-        stats = joint_backward(task_loss=llm_loss,
-                               topo_losses_fn=lambda: build_topographic_losses(
-                                   lora_modules,
-                                   topology,
-                                   adapter,
-                                   chunk_size=cfg.topography.distances.chunk_size
-                               ),
-                               groups=groups,
-                               weights=topo_weights,
-                               weight_optimizer=topo_weights_opt)
+
+        response_vectors = {
+            name: activation[motion_mask].transpose(0, 1)
+            for name, activation in activation_cache.items()
+        }
+
+        stats = activation_joint_backward(
+            task_loss=llm_loss,
+            topo_losses_fn=lambda: build_activation_losses(
+                response_vectors,
+                topology,
+                chunk_size=cfg.topography.distances.chunk_size
+            ),
+            weights=topo_weights,
+            parameters=parameters,
+            module_groups=groups,
+            topo_coefficients_optimizer=topo_weights_opt
+        )
 
         optimizer.step()
 
         topo = stats["topo_mean"]
-        row = stats["row_norm_mean"]
+        row = stats["response_norm_mean"]
 
         topo_text = "off" if topo is None else f"{topo:.6e}"
         row_text = "off" if row is None else f"{row:.3e}"
@@ -160,9 +184,15 @@ def main(cfg: DictConfig):
             f"active={(applied > 0).sum().item()}/{len(groups)}"
         )
 
+        activation_cache.clear()
+        response_vectors.clear()
+
         if (cfg.topography.warmup_steps is not None
                 and step + 1 >= int(cfg.topography.warmup_steps)):
             break
+
+    for handle in activation_handles:
+        handle.remove()
 
 
 def init_training_device(cfg: DictConfig):

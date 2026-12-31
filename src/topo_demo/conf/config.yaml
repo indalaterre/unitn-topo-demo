@@ -22,6 +22,8 @@ topography:
   epsilon: 1e-8
   warmup_steps: 30
 
+  shape: 2d # 3d
+
   distances:
     chunk_size: 2048
 
@@ -43,6 +45,7 @@ motion:
 lora:
   rank: 128
   alpha: 256
+  dropout: 0.5
 
   loss:
     coefficient:

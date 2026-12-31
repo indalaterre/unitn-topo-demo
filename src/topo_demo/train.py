@@ -40,6 +40,7 @@ def build_batch(
     masks = []
     targets = []
     sequences = []
+    motion_masks = []
 
     for index, (motion_vectors, caption) in enumerate(
         zip(encoded_motions, captions, strict=True)
@@ -107,6 +108,13 @@ def build_batch(
                 f"Example {index}: embedding and label lengths differ"
             )
 
+        motion_mask = torch.zeros(sequence.shape[0], dtype=torch.bool, device=device)
+
+        motion_start, motion_end = position, position + motion_vectors.shape[0]
+        motion_mask[motion_start:motion_end] = True
+
+        motion_masks.append(motion_mask)
+
         targets.append(labels)
         sequences.append(sequence)
         masks.append(torch.ones_like(labels))
@@ -121,11 +129,15 @@ def build_batch(
                                   batch_first=True,
                                   padding_value=0)
 
-    return {
+    motion_masks = pad_sequence(motion_masks, batch_first=True, padding_value=False)
+
+    batch = {
         "labels": labels,
         "inputs_embeds": input_embeds,
         "attention_mask": attention_mask
     }
+
+    return batch, motion_masks
 
 
 def build_prompts():
